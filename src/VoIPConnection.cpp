@@ -16,12 +16,12 @@
 #include "godot_cpp/variant/utility_functions.hpp"
 #include "godot_cpp/classes/display_server.hpp"
 #include "godot_cpp/variant/callable.hpp"
-#include "godot_cpp/classes/audio_effect_hard_limiter.hpp"
 
 #include "profiling.h"
 #include <thread>
 
 #include "RingBuffer.h"
+#include <algorithm>
 #include <cmath>
 
 const int VOIP_CHANNEL = 11;
@@ -350,10 +350,6 @@ void VoIPConnection::set_peer_volume_db( int64_t peer_id, float volume_db )
     if ( receiving_peer != nullptr )
     {
         receiving_peer->volume_db = volume_db;
-        if ( receiving_peer->audio_effect_hard_limiter.is_valid() )
-        {
-            receiving_peer->audio_effect_hard_limiter->set_pre_gain_db( volume_db );
-        }
     }
 }
 
@@ -418,11 +414,9 @@ void VoIPConnection::capture_encode_send_thread_loop()
     // denoiser resampler is built here lazily and rebuilt on a device switch.
     int input_mix_rate = 0;
     int capture_chunk_frames = 0;
-    std::vector<godot::AudioFrame> encode_pending;
+    std::vector<float> encode_pending;
     godot::Ref<godot::AudioBuffer> capture_buffer = godot::AudioBuffer::create( 4096 );
-    godot::Ref<godot::AudioBuffer> limiter_src_buffer = godot::AudioBuffer::create( 4096 );
-    godot::Ref<godot::AudioBuffer> limiter_dst_buffer = godot::AudioBuffer::create( 4096 );
-    godot::Ref<godot::AudioBuffer> local_monitor_resampled_buf = godot::AudioBuffer::create( 4096 );
+    std::vector<godot::AudioFrame> local_monitor_frames_buf;
     uint64_t next_overflow_log_ms = 0;
     uint32_t suppressed_overflow_logs = 0;
     uint8_t packet_number = 0;
@@ -565,16 +559,6 @@ void VoIPConnection::capture_encode_send_thread_loop()
                 }
                 denoise_input_buffer.resize( leftover );
 
-                // Step 3: Write denoised samples into limiter_src_buffer
-                if ( samples_to_process > 0 )
-                {
-                    ensure_audio_buffer( limiter_src_buffer, samples_to_process );
-                    auto *src_frames = reinterpret_cast<godot::AudioFrame *>( limiter_src_buffer->get_data_address() );
-                    for ( int i = 0; i < samples_to_process; ++i )
-                    {
-                        src_frames[i] = godot::AudioFrame{ out_ptr[i], out_ptr[i] };
-                    }
-                }
                 sample_count = samples_to_process;
             }
             // with bad combinations of sampling rates and audio_package_duration it can happen
@@ -587,20 +571,16 @@ void VoIPConnection::capture_encode_send_thread_loop()
 
             {
                 {
-                    PROFILE_FUNCTION_NAMED( "hard_limiter_effect" );
-                    float gain = microphone_gain.load();
-                    sending_peer.audio_effect_hard_limiter->set_pre_gain_db( gain );
-                    ensure_audio_buffer( limiter_dst_buffer, sample_count );
-                    sending_peer.audio_effect_hard_limiter_instance->process_audio_buffer(
-                        limiter_src_buffer, limiter_dst_buffer, sample_count );
+                    PROFILE_FUNCTION_NAMED( "voice_dynamics_processing" );
+                    sending_peer.dynamics.set_gain_db( microphone_gain.load() );
+                    sending_peer.dynamics.process( denoise_output_buffer.ptrw(), sample_count );
                 }
-                const godot::AudioFrame *limited_frames =
-                    reinterpret_cast<const godot::AudioFrame *>( limiter_dst_buffer->get_data_address() );
+                const float *processed_samples = denoise_output_buffer.ptr();
                 float peak = 0.0f;
                 double sum_sq = 0.0;
                 for ( int i = 0; i < sample_count; ++i )
                 {
-                    float sample = limited_frames[i].left;
+                    float sample = processed_samples[i];
                     float abs_sample = std::abs( sample );
                     if ( abs_sample > peak )
                     {
@@ -614,8 +594,7 @@ void VoIPConnection::capture_encode_send_thread_loop()
                 microphone_loudness_db.store( rms > 0.0f ? 20.0f * std::log10( rms ) : min_db );
             }
 
-            const godot::AudioFrame *send_frames =
-                reinterpret_cast<const godot::AudioFrame *>( limiter_dst_buffer->get_data_address() );
+            const float *send_samples = denoise_output_buffer.ptr();
 
             if ( !muted.load() )
             {
@@ -623,17 +602,17 @@ void VoIPConnection::capture_encode_send_thread_loop()
                 // for things like walkie-talkies or intercoms, where the player could hear
                 // themselves...
                 //
-                // limiter_dst_buffer is 48 kHz denoiser output; these playbacks are
-                // drained at godot_mix_rate, so convert back when they differ.
-                const godot::AudioFrame *local_monitor_frames = send_frames;
-                int local_monitor_count = sample_count;
+                // denoise_output_buffer is 48 kHz; local monitor playbacks are drained at
+                // godot_mix_rate, so convert back when they differ.
+                int local_monitor_count = 0;
                 if ( sending_peer._local_monitor_resampler != nullptr )
                 {
                     PROFILE_FUNCTION_NAMED( "local_monitor_resampling" );
                     int estimated_out = (int)( (double)sample_count * godot_mix_rate / DENOISER_MIX_RATE ) + 16;
-                    ensure_audio_buffer( local_monitor_resampled_buf, estimated_out );
-                    auto *resampled_ptr =
-                        reinterpret_cast<godot::AudioFrame *>( local_monitor_resampled_buf->get_data_address() );
+                    if ( static_cast<int>( local_monitor_frames_buf.size() ) < estimated_out )
+                    {
+                        local_monitor_frames_buf.resize( static_cast<size_t>( estimated_out ) );
+                    }
                     int inputSamplesLeft = sample_count;
                     int inputIndex = 0;
                     int outputIndex = 0;
@@ -642,21 +621,40 @@ void VoIPConnection::capture_encode_send_thread_loop()
                     {
                         if ( sending_peer._local_monitor_resampler->isWriteNeeded() )
                         {
-                            float mono_in = send_frames[inputIndex].left;
+                            float mono_in = send_samples[inputIndex];
                             sending_peer._local_monitor_resampler->writeNextFrame( &mono_in );
                             inputIndex++;
                             inputSamplesLeft--;
                         }
                         else
                         {
+                            if ( outputIndex >= static_cast<int>( local_monitor_frames_buf.size() ) )
+                            {
+                                local_monitor_frames_buf.resize( static_cast<size_t>( outputIndex + 64 ) );
+                            }
                             sending_peer._local_monitor_resampler->readNextFrame( &resampled_sample );
-                            resampled_ptr[outputIndex] = godot::AudioFrame{ resampled_sample, resampled_sample };
+                            local_monitor_frames_buf[static_cast<size_t>( outputIndex )] =
+                                godot::AudioFrame{ resampled_sample, resampled_sample };
                             outputIndex++;
                         }
                     }
-                    local_monitor_frames = resampled_ptr;
                     local_monitor_count = outputIndex;
                 }
+                else
+                {
+                    if ( static_cast<int>( local_monitor_frames_buf.size() ) < sample_count )
+                    {
+                        local_monitor_frames_buf.resize( static_cast<size_t>( sample_count ) );
+                    }
+                    for ( int i = 0; i < sample_count; ++i )
+                    {
+                        local_monitor_frames_buf[static_cast<size_t>( i )] =
+                            godot::AudioFrame{ send_samples[i], send_samples[i] };
+                    }
+                    local_monitor_count = sample_count;
+                }
+
+                const godot::AudioFrame *local_monitor_frames = local_monitor_frames_buf.data();
 
                 std::shared_lock sending_lock(sending_audio_stream_vectors_mutex);
                 PROFILE_FUNCTION_NAMED( "fill_local_audio_buffer" );
@@ -703,7 +701,7 @@ void VoIPConnection::capture_encode_send_thread_loop()
 
             // Hold the chunk back until a whole packet has accumulated, in 48 kHz
             // samples (see packet_frames).
-            encode_pending.insert( encode_pending.end(), send_frames, send_frames + sample_count );
+            encode_pending.insert( encode_pending.end(), send_samples, send_samples + sample_count );
             if ( static_cast<int>( encode_pending.size() ) < packet_frames )
                 continue;
 
@@ -720,7 +718,7 @@ void VoIPConnection::capture_encode_send_thread_loop()
                 {
                     if ( sending_peer._opus_resampler->isWriteNeeded() )
                     {
-                        float mono_in = encode_pending[inputIndex].left;
+                        float mono_in = encode_pending[inputIndex];
                         sending_peer._opus_resampler->writeNextFrame( &mono_in );
                         inputIndex++;
                         inputSamplesLeft--;
@@ -737,7 +735,7 @@ void VoIPConnection::capture_encode_send_thread_loop()
             {
                 for ( int i = 0; i < packet_frames; ++i )
                 {
-                    float32_buffer[i] = encode_pending[i].left;
+                    float32_buffer[i] = encode_pending[i];
                 }
                 numSamplesInSampleBuffer = packet_frames;
             }
@@ -837,7 +835,7 @@ int decode(
     int frame_size,
     oboe::resampler::MultiChannelResampler * resampler,
     godot::PackedFloat32Array& float32_buffer,
-    godot::Ref<godot::AudioBuffer>& stream_buffer,
+    std::vector<float>& mono_out,
     int mix_rate_out,
     int mix_rate_in)
 {
@@ -855,8 +853,10 @@ int decode(
     if ( resampler != nullptr )
     {
         int estimated_out = (int)( (double)numDecodedSamples * mix_rate_out / ( mix_rate_in > 0 ? mix_rate_in : 48000 ) ) + 32;
-        ensure_audio_buffer( stream_buffer, estimated_out );
-        auto *out_frames = reinterpret_cast<godot::AudioFrame *>( stream_buffer->get_data_address() );
+        if ( static_cast<int>( mono_out.size() ) < estimated_out )
+        {
+            mono_out.resize( static_cast<size_t>( estimated_out ) );
+        }
         int inputSamplesLeft = numDecodedSamples;
         int inputIndex = 0;
         int outputIndex = 0;
@@ -870,25 +870,26 @@ int decode(
             }
             else
             {
-                if ( outputIndex >= stream_buffer->get_frame_count() )
+                if ( outputIndex >= static_cast<int>( mono_out.size() ) )
                 {
-                    stream_buffer->resize( outputIndex + 64 );
-                    out_frames = reinterpret_cast<godot::AudioFrame *>( stream_buffer->get_data_address() );
+                    mono_out.resize( static_cast<size_t>( outputIndex + 64 ) );
                 }
                 float frame;
                 resampler->readNextFrame( &frame );
-                out_frames[outputIndex++] = godot::AudioFrame{ frame, frame };
+                mono_out[static_cast<size_t>( outputIndex++ )] = frame;
             }
         }
         return outputIndex;
     }
     else
     {
-        ensure_audio_buffer( stream_buffer, numDecodedSamples );
-        auto *out_frames = reinterpret_cast<godot::AudioFrame *>( stream_buffer->get_data_address() );
+        if ( static_cast<int>( mono_out.size() ) < numDecodedSamples )
+        {
+            mono_out.resize( static_cast<size_t>( numDecodedSamples ) );
+        }
         for ( int i = 0; i < numDecodedSamples; ++i )
         {
-            out_frames[i] = godot::AudioFrame{ float32_buffer[i], float32_buffer[i] };
+            mono_out[static_cast<size_t>( i )] = float32_buffer[i];
         }
         return numDecodedSamples;
     }
@@ -902,8 +903,8 @@ void VoIPConnection::receive_decode_thread_loop()
 
     godot::PackedFloat32Array float32_buffer;
     float32_buffer.resize( 2 * audio_package_duration_ms * mix_rate / 1000 );
-    godot::Ref<godot::AudioBuffer> stream_buffer = godot::AudioBuffer::create( 4096 );
-    godot::Ref<godot::AudioBuffer> recv_limiter_dst = godot::AudioBuffer::create( 4096 );
+    std::vector<float> decoded_mono( 4096, 0.0f );
+    std::vector<godot::AudioFrame> out_frames_buf( 4096 );
 
     int duration = 0;
     int total_duration = 0;
@@ -961,6 +962,10 @@ void VoIPConnection::receive_decode_thread_loop()
                         receiving_peer->stream_has_packets_until =
                             godot::Time::get_singleton()->get_ticks_msec() + buffer_length * 1000;
                         opus_decoder_ctl(receiving_peer->opus_decoder, OPUS_RESET_STATE);
+                        if ( receiving_peer->dynamics )
+                        {
+                            receiving_peer->dynamics->reset();
+                        }
                         std::shared_lock receiving_streams_lock(receiving_audio_stream_vectors_mutex);
                         for (auto& playback_data : receiving_peer->playbacks)
                         {
@@ -1060,7 +1065,7 @@ void VoIPConnection::receive_decode_thread_loop()
                         auto resampler = receiving_peer->_resampler;
                         stream_frame_count = decode(packet.ptr() + 1, packet.size() - 1,
                             opus_decoder, audio_package_duration_ms * mix_rate / 1000,
-                            resampler, float32_buffer, stream_buffer, godot_mix_rate, mix_rate);
+                            resampler, float32_buffer, decoded_mono, godot_mix_rate, mix_rate);
                         processed_packet = true;
                         break;
                     }
@@ -1081,7 +1086,7 @@ void VoIPConnection::receive_decode_thread_loop()
                         auto resampler = receiving_peer->_resampler;
                         stream_frame_count = decode(nullptr, 0,
                             opus_decoder, audio_package_duration_ms * mix_rate / 1000,
-                            resampler, float32_buffer, stream_buffer, godot_mix_rate, mix_rate);
+                            resampler, float32_buffer, decoded_mono, godot_mix_rate, mix_rate);
                     }
                     else
                     {
@@ -1094,21 +1099,22 @@ void VoIPConnection::receive_decode_thread_loop()
                             auto resampler = receiving_peer->_resampler;
                             stream_frame_count = decode(nullptr, 0,
                                 opus_decoder, audio_package_duration_ms * mix_rate / 1000,
-                                resampler, float32_buffer, stream_buffer, godot_mix_rate, mix_rate);
+                                resampler, float32_buffer, decoded_mono, godot_mix_rate, mix_rate);
                             receiving_peer->muted_fade_frames++;
                             float gain = 1.0f - static_cast<float>(receiving_peer->muted_fade_frames) / MUTE_FADE_FRAMES;
-                            auto *frames_ptr = reinterpret_cast<godot::AudioFrame *>( stream_buffer->get_data_address() );
                             for (int s = 0; s < stream_frame_count; ++s)
                             {
-                                frames_ptr[s].left *= gain;
-                                frames_ptr[s].right *= gain;
+                                decoded_mono[static_cast<size_t>( s )] *= gain;
                             }
                         }
                         else
                         {
                             // fully muted: push silence
-                            ensure_audio_buffer( stream_buffer, silence_frame_count );
-                            stream_buffer->set_zero( 0, silence_frame_count );
+                            if ( static_cast<int>( decoded_mono.size() ) < silence_frame_count )
+                            {
+                                decoded_mono.resize( static_cast<size_t>( silence_frame_count ) );
+                            }
+                            std::fill( decoded_mono.begin(), decoded_mono.begin() + silence_frame_count, 0.0f );
                             stream_frame_count = silence_frame_count;
                         }
                     }
@@ -1117,26 +1123,30 @@ void VoIPConnection::receive_decode_thread_loop()
                 }
                 if (processed_packet)
                 {
-                    godot::Ref<godot::AudioBuffer> output_buffer = stream_buffer;
                     if ( !receiving_peer->peer_is_muted && stream_frame_count > 0 )
                     {
                         if ( receiving_peer->volume_db <= -79.0f )
                         {
-                            stream_buffer->set_zero( 0, stream_frame_count );
+                            std::fill( decoded_mono.begin(), decoded_mono.begin() + stream_frame_count, 0.0f );
                         }
-                        else if ( receiving_peer->audio_effect_hard_limiter_instance.is_valid() )
+                        else if ( receiving_peer->dynamics )
                         {
-                            PROFILE_FUNCTION_NAMED( "peer_hard_limiter_effect" );
-                            receiving_peer->audio_effect_hard_limiter->set_pre_gain_db( receiving_peer->volume_db );
-                            ensure_audio_buffer( recv_limiter_dst, stream_frame_count );
-                            receiving_peer->audio_effect_hard_limiter_instance->process_audio_buffer(
-                                stream_buffer, recv_limiter_dst, stream_frame_count );
-                            output_buffer = recv_limiter_dst;
+                            PROFILE_FUNCTION_NAMED( "peer_voice_dynamics" );
+                            receiving_peer->dynamics->set_gain_db( receiving_peer->volume_db );
+                            receiving_peer->dynamics->process( decoded_mono.data(), stream_frame_count );
                         }
                     }
 
-                    const godot::AudioFrame *out_frames =
-                        reinterpret_cast<const godot::AudioFrame *>( output_buffer->get_data_address() );
+                    if ( static_cast<int>( out_frames_buf.size() ) < stream_frame_count )
+                    {
+                        out_frames_buf.resize( static_cast<size_t>( stream_frame_count ) );
+                    }
+                    for ( int s = 0; s < stream_frame_count; ++s )
+                    {
+                        const float sample = decoded_mono[static_cast<size_t>( s )];
+                        out_frames_buf[static_cast<size_t>( s )] = godot::AudioFrame{ sample, sample };
+                    }
+                    const godot::AudioFrame *out_frames = out_frames_buf.data();
 
                     receiving_audio_stream_vectors_mutex.lock_shared();
                     PROFILE_FUNCTION_NAMED( "pushing_to_audio_playbacks" );
@@ -1320,9 +1330,20 @@ void VoIPConnection::initialize( godot::Ref<godot::MultiplayerPeer> multiplayer_
         sending_peer._local_monitor_resampler = oboe::resampler::MultiChannelResampler::make(
             1, DENOISER_MIX_RATE, godot_mix_rate, oboe::resampler::MultiChannelResampler::Quality::High );
     }
-    sending_peer.audio_effect_hard_limiter.instantiate();
-    sending_peer.audio_effect_hard_limiter->set_ceiling_db( -0.1f );
-    sending_peer.audio_effect_hard_limiter_instance = sending_peer.audio_effect_hard_limiter->instantiate();
+    VoiceDynamicsConfig send_cfg;
+    send_cfg.sample_rate = static_cast<float>( DENOISER_MIX_RATE );
+    send_cfg.enable_highpass = true;
+    send_cfg.highpass_hz = 80.0f;
+    send_cfg.comp_threshold_db = -12.0f;
+    send_cfg.comp_ratio = 4.0f;
+    send_cfg.comp_knee_db = 8.0f;
+    send_cfg.comp_attack_ms = 5.0f;
+    send_cfg.comp_release_ms = 100.0f;
+    send_cfg.ceiling_db = -2.5f;
+    send_cfg.limiter_lookahead_ms = 3.0f;
+    send_cfg.limiter_release_ms = 70.0f;
+    sending_peer.dynamics.configure( send_cfg );
+    sending_peer.dynamics.set_gain_db( microphone_gain.load() );
 
     // start both threads, as we'll need them for sure!
     capture_encode_send_thread.instantiate();
@@ -1458,8 +1479,6 @@ VoIPConnection::VoIPReceivingPeer * VoIPConnection::get_or_create_receiving_peer
                 oboe::resampler::MultiChannelResampler::Quality::High );
         }
 
-        new_peer.audio_effect_hard_limiter.instantiate();
-        new_peer.audio_effect_hard_limiter->set_ceiling_db( -0.1f );
         float initial_db = 0.0f;
         auto it = peer_volumes_db.find( peer_id );
         if ( it != peer_volumes_db.end() )
@@ -1467,8 +1486,21 @@ VoIPConnection::VoIPReceivingPeer * VoIPConnection::get_or_create_receiving_peer
             initial_db = it->second;
         }
         new_peer.volume_db = initial_db;
-        new_peer.audio_effect_hard_limiter->set_pre_gain_db( initial_db );
-        new_peer.audio_effect_hard_limiter_instance = new_peer.audio_effect_hard_limiter->instantiate();
+
+        VoiceDynamicsConfig recv_cfg;
+        recv_cfg.sample_rate = static_cast<float>( godot_mix_rate );
+        recv_cfg.enable_highpass = false;
+        recv_cfg.comp_threshold_db = -6.0f;
+        recv_cfg.comp_ratio = 3.0f;
+        recv_cfg.comp_knee_db = 6.0f;
+        recv_cfg.comp_attack_ms = 5.0f;
+        recv_cfg.comp_release_ms = 100.0f;
+        recv_cfg.ceiling_db = -1.0f;
+        recv_cfg.limiter_lookahead_ms = 3.0f;
+        recv_cfg.limiter_release_ms = 70.0f;
+        new_peer.dynamics = std::make_shared<VoiceDynamicsProcessor>();
+        new_peer.dynamics->configure( recv_cfg );
+        new_peer.dynamics->set_gain_db( initial_db );
 
         receiving_peers.push_back( new_peer );
         receiving_peer = &receiving_peers.write[receiving_peers.size() - 1];

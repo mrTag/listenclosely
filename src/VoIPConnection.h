@@ -11,12 +11,12 @@
 #include <godot_cpp/classes/audio_stream_player3d.hpp>
 #include <godot_cpp/classes/multiplayer_peer.hpp>
 
+#include <memory>
 #include <shared_mutex>
 #include <unordered_map>
 
-#include "godot_cpp/classes/audio_effect_instance.hpp"
-#include "godot_cpp/classes/audio_effect_hard_limiter.hpp"
 #include "AudioStreamVoip.h"
+#include "VoiceDynamicsProcessor.h"
 #include <rnnoise.h>
 
 struct OpusEncoder;
@@ -85,8 +85,7 @@ protected:
         // there can be multiple audiostream players per peer, so these are vectors:
         godot::Vector<PlaybackData> playbacks;
 
-        godot::Ref<godot::AudioEffectHardLimiter> audio_effect_hard_limiter;
-        godot::Ref<godot::AudioEffectInstance> audio_effect_hard_limiter_instance;
+        std::shared_ptr<VoiceDynamicsProcessor> dynamics;
         float volume_db = 0.0f;
     };
     godot::Vector<VoIPReceivingPeer> receiving_peers;
@@ -151,8 +150,7 @@ protected:
         OpusEncoder *_opus_encoder = nullptr;
         // even when sending, there still can be audiostream players (walkie talkie, intercom...)
         godot::Vector<PlaybackData> playbacks;
-        godot::Ref<godot::AudioEffectHardLimiter> audio_effect_hard_limiter;
-        godot::Ref<godot::AudioEffectInstance> audio_effect_hard_limiter_instance;
+        VoiceDynamicsProcessor dynamics;
     };
     VoIPSendingPeer sending_peer;
     std::shared_mutex sending_audio_stream_vectors_mutex;
