@@ -141,7 +141,7 @@ int32_t AudioStreamVoipPlayback::_mix( godot::AudioFrame *p_buffer, float p_rate
     }
     mixed += to_mix;
 
-    if (fill_with_zero)
+    if (fill_with_zero.load(std::memory_order_relaxed))
     {
         for (int i = to_mix; i < p_frames; i++)
         {

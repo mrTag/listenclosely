@@ -19,7 +19,7 @@ protected:
 
     bool active = false;
     uint64_t mixed = 0;
-    bool fill_with_zero = true;
+    std::atomic<bool> fill_with_zero{ true };
     godot::RingBuffer<godot::AudioFrame> ring_buffer;
 
     // _start/_stop run on any thread; only _mix may move the read position, so it
@@ -57,8 +57,8 @@ public:
     bool push_buffer( const godot::PackedVector2Array& p_buffer );
     int get_free_buffer_size() const;
     int get_available_buffer_size() const;
-    void set_fill_with_zero(bool fwz) { fill_with_zero = fwz; }
-    bool get_fill_with_zero() const { return fill_with_zero; }
+    void set_fill_with_zero(bool fwz) { fill_with_zero.store(fwz, std::memory_order_relaxed); }
+    bool get_fill_with_zero() const { return fill_with_zero.load(std::memory_order_relaxed); }
 
     // Standing occupancy the ring may keep; 0 disables trimming. Must stay well
     // below the ring capacity.

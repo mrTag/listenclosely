@@ -43,7 +43,7 @@ protected:
     int godot_mix_rate = 48000;
     // Receiving side only: playback ring capacity, de-jitter urgency threshold and
     // the late-packet drop window all derive from it.
-    float buffer_length = 0.05f;
+    float buffer_length = 0.07f;
     int audio_package_duration_ms = 20;
 
     // Local self-monitor ("I hear myself") playbacks bypass opus and the network, so
@@ -75,6 +75,12 @@ protected:
         bool received_first_packet = false;
         bool peer_is_muted = false;
         int muted_fade_frames = 0;
+        bool in_silence = false;
+        int silence_fade_frames = 0;
+        bool has_seen_talkspurt = false;
+        uint8_t last_talkspurt_id = 0;
+        bool has_silenced_talkspurt = false;
+        uint8_t silenced_talkspurt_id = 0;
         godot::Vector<godot::PackedByteArray> queued_packets;
         godot::Vector<uint64_t> queued_packets_received_times;
 
@@ -171,6 +177,11 @@ protected:
     std::atomic<float> send_thread_percentage_busy = 0.0f;
     std::atomic<float> receive_thread_percentage_busy = 0.0f;
     std::atomic_bool muted = false;
+    std::atomic<bool> vad_enabled = true;
+    std::atomic<float> vad_threshold = 0.5f;
+    std::atomic<int> vad_hangover_ms = 300;
+    std::atomic<float> vad_rms_threshold_db = -55.0f;
+    std::atomic<bool> sending_in_talkspurt = false;
 
     godot::Ref<godot::MultiplayerPeer> multiplayer_peer;
     std::mutex multiplayer_peer_mutex;
@@ -211,6 +222,15 @@ public:
     void set_muted( bool p_muted );
     bool is_muted() const { return muted.load(); }
     bool is_peer_muted( int64_t peer_id );
+
+    bool get_vad_enabled() const { return vad_enabled.load(); }
+    void set_vad_enabled( bool p_enabled ) { vad_enabled.store( p_enabled ); }
+    float get_vad_threshold() const { return vad_threshold.load(); }
+    void set_vad_threshold( float p_threshold ) { vad_threshold.store( p_threshold ); }
+    int get_vad_hangover_ms() const { return vad_hangover_ms.load(); }
+    void set_vad_hangover_ms( int p_ms ) { vad_hangover_ms.store( godot::MAX( 0, p_ms ) ); }
+    float get_vad_rms_threshold_db() const { return vad_rms_threshold_db.load(); }
+    void set_vad_rms_threshold_db( float p_db ) { vad_rms_threshold_db.store( p_db ); }
 
     void set_peer_volume_db( int64_t peer_id, float volume_db );
     float get_peer_volume_db( int64_t peer_id );
